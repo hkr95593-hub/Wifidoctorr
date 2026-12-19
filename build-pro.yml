@@ -1,0 +1,545 @@
+name: Build Pro APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - name: Create project
+        run: |
+          mkdir -p projpro/app
+          mkdir -p projpro/app/src/main
+          mkdir -p projpro/app/src/main/java/com/wifidoctor
+          mkdir -p projpro/app/src/main/res/drawable
+          mkdir -p projpro/app/src/main/res/mipmap-anydpi-v26
+          mkdir -p projpro/app/src/main/res/values
+          mkdir -p projpro
+          cat > projpro/app/build.gradle.kts <<'WD_EOF'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.wifidoctor"
+              compileSdk = 34
+              defaultConfig { applicationId = "com.wifidoctor.pro"; minSdk = 29; targetSdk = 34; versionCode = 2; versionName = "2.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          WD_EOF
+          cat > projpro/app/src/main/AndroidManifest.xml <<'WD_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+              <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <application android:label="واي فاي برو" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher"
+                  android:usesCleartextTraffic="true" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          WD_EOF
+          cat > projpro/app/src/main/java/com/wifidoctor/MainActivity.kt <<'WD_EOF'
+          package com.wifidoctor
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.ActivityManager
+          import android.app.AppOpsManager
+          import android.app.usage.NetworkStats
+          import android.app.usage.NetworkStatsManager
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.drawable.GradientDrawable
+          import android.location.LocationManager
+          import android.net.ConnectivityManager
+          import android.net.Uri
+          import android.net.wifi.WifiManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Environment
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.Button
+          import android.widget.CheckBox
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import java.io.ByteArrayOutputStream
+          import java.io.File
+          import java.io.RandomAccessFile
+          import java.net.ConnectException
+          import java.net.DatagramPacket
+          import java.net.DatagramSocket
+          import java.net.HttpURLConnection
+          import java.net.InetAddress
+          import java.net.InetSocketAddress
+          import java.net.Socket
+          import java.net.URL
+          import java.util.Locale
+          import java.util.concurrent.atomic.AtomicLong
+          import kotlin.concurrent.thread
+          import kotlin.math.abs
+
+          class Task(val url: String, val conns: Int, val limit: Long, val prio: Int) {
+              @Volatile var name = ""
+              @Volatile var total = 0L
+              val done = AtomicLong()
+              var last = 0L
+              @Volatile var state = "بالانتظار"
+              @Volatile var cancel = false
+              @Volatile var err = ""
+          }
+
+          class Throttle(private val bps: Long) {
+              private val t0 = System.nanoTime()
+              private var sent = 0L
+              @Synchronized fun take(n: Int) {
+                  if (bps <= 0) return
+                  sent += n
+                  val due = t0 + sent * 1_000_000_000L / bps
+                  val now = System.nanoTime()
+                  if (due > now) Thread.sleep((due - now) / 1_000_000)
+              }
+          }
+
+          @Suppress("DEPRECATION")
+          class MainActivity : Activity() {
+              private val BG = 0xFF0E1B2B.toInt(); private val PANEL = 0xFF15273D.toInt(); private val LINE = 0xFF26405E.toInt()
+              private val TX = 0xFFE8EEF5.toInt(); private val MU = 0xFF8FA3B8.toInt(); private val OK = 0xFF35C2B2.toInt()
+              private val WARN = 0xFFF2B134.toInt(); private val BAD = 0xFFF0675B.toInt()
+              private val h = Handler(Looper.getMainLooper())
+              private lateinit var pages: List<View>
+              private val tabs = ArrayList<TextView>()
+              private lateinit var scanOut: TextView
+              private lateinit var scanBtn: Button
+              private lateinit var appsBox: LinearLayout
+              private lateinit var dlOut: TextView
+              private var focusBtn: Button? = null
+              private val marked = HashSet<String>()
+              private var focus = false
+              private var conns = 8
+              private var limitIdx = 0
+              private var prio = 0
+              private val limits = longArrayOf(0, 1_000_000, 2_000_000, 5_000_000)
+              private val queue = ArrayList<Task>()
+              private val issues = ArrayList<String>()
+              private var ticks = 0
+              data class P(val avg: Double, val jit: Double, val loss: Int, val n: Int)
+
+              private fun dp(x: Int) = (x * resources.displayMetrics.density).toInt()
+              private fun f(d: Double, p: Int = 0) = String.format(Locale.US, "%.${p}f", d)
+              private fun sz(b: Long) = if (b >= 1e9) f(b / 1e9, 2) + " GB" else f(b / 1e6, 0) + " MB"
+              private fun tv(t: String, s: Float = 15f, c: Int = TX): TextView {
+                  val v = TextView(this); v.text = t; v.textSize = s; v.setTextColor(c); v.textDirection = View.TEXT_DIRECTION_RTL; return v
+              }
+              private fun btn(t: String, bg: Int = OK, act: () -> Unit): Button {
+                  val b = Button(this); b.text = t; b.isAllCaps = false; b.textSize = 15f
+                  b.setTextColor(if (bg == OK) 0xFF06231F.toInt() else TX)
+                  val g = GradientDrawable(); g.setColor(bg); g.cornerRadius = dp(8).toFloat(); b.background = g
+                  b.setOnClickListener { act() }; return b
+              }
+              private fun LinearLayout.put(v: View) {
+                  val lp = LinearLayout.LayoutParams(-1, -2); lp.setMargins(0, dp(6), 0, dp(6)); addView(v, lp)
+              }
+              private fun page(): Pair<ScrollView, LinearLayout> {
+                  val l = LinearLayout(this); l.orientation = LinearLayout.VERTICAL; l.setPadding(dp(16), dp(12), dp(16), dp(24))
+                  val s = ScrollView(this); s.addView(l); return Pair(s, l)
+              }
+              private fun log(s: String) = runOnUiThread { scanOut.append(s + "\n") }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  window.statusBarColor = BG; window.navigationBarColor = PANEL
+                  val root = LinearLayout(this); root.orientation = LinearLayout.VERTICAL; root.setBackgroundColor(BG)
+                  root.layoutDirection = View.LAYOUT_DIRECTION_RTL; root.setPadding(0, dp(28), 0, 0)
+                  val (s1, l1) = page(); val (s2, l2) = page(); val (s3, l3) = page()
+
+                  l1.put(tv("فحص الشبكة", 24f))
+                  l1.put(tv("يفحص الواي فاي والقنوات والـDNS والسرعة ويحدد السبب.", 13f, MU))
+                  scanBtn = btn("ابدأ الفحص الكامل") { startScan() }; l1.put(scanBtn)
+                  scanOut = tv("", 14f); scanOut.setTextIsSelectable(true); l1.put(scanOut)
+
+                  l2.put(tv("التطبيقات", 24f))
+                  l2.put(tv("استهلاك الواي فاي آخر 24 ساعة. علّم التطبيقات اللي تبي توقفها وقت التنزيل.", 13f, MU))
+                  l2.put(btn("تحديث القائمة", LINE) { loadApps() })
+                  focusBtn = btn("وضع التنزيل: متوقف", LINE) { toggleFocus() }; l2.put(focusBtn!!)
+                  appsBox = LinearLayout(this); appsBox.orientation = LinearLayout.VERTICAL; l2.put(appsBox)
+
+                  l3.put(tv("التنزيلات", 24f))
+                  l3.put(tv("تنزيل بعدة اتصالات متوازية ياخذ حصة أكبر من الخط، مع طابور وأولويات.", 13f, MU))
+                  val url = EditText(this); url.hint = "رابط التنزيل https://..."; url.setTextColor(TX); url.setHintTextColor(MU)
+                  url.setSingleLine(); url.textDirection = View.TEXT_DIRECTION_LTR; l3.put(url)
+                  val bc = btn("عدد الاتصالات: $conns", LINE) {}
+                  bc.setOnClickListener { conns = if (conns >= 16) 4 else conns * 2; bc.text = "عدد الاتصالات: $conns" }
+                  fun lt() = if (limits[limitIdx] == 0L) "بدون حد" else "${limits[limitIdx] / 1_000_000} MB/s"
+                  val bl = btn("حد السرعة: " + lt(), LINE) {}
+                  bl.setOnClickListener { limitIdx = (limitIdx + 1) % limits.size; bl.text = "حد السرعة: " + lt() }
+                  val bp = btn("الأولوية: عادية", LINE) {}
+                  bp.setOnClickListener { prio = 1 - prio; bp.text = "الأولوية: " + if (prio == 1) "عالية" else "عادية" }
+                  l3.put(bc); l3.put(bl); l3.put(bp)
+                  l3.put(btn("أضف للطابور") {
+                      val u = url.text.toString().trim()
+                      if (u.startsWith("http")) { synchronized(queue) { queue.add(Task(u, conns, limits[limitIdx], prio)) }; url.setText("") }
+                  })
+                  l3.put(btn("إلغاء التنزيل الحالي", LINE) { synchronized(queue) { queue.filter { it.state == "جاري" }.forEach { it.cancel = true } } })
+                  dlOut = tv("", 14f); l3.put(dlOut)
+
+                  val frame = FrameLayout(this)
+                  pages = listOf(s1, s2, s3)
+                  pages.forEach { frame.addView(it, FrameLayout.LayoutParams(-1, -1)) }
+                  val bar = LinearLayout(this); bar.setBackgroundColor(PANEL)
+                  listOf("فحص", "التطبيقات", "التنزيلات").forEachIndexed { i, n ->
+                      val t = TextView(this); t.text = n; t.gravity = Gravity.CENTER; t.textSize = 15f; t.setPadding(0, dp(14), 0, dp(14))
+                      t.setOnClickListener { show(i) }; bar.addView(t, LinearLayout.LayoutParams(0, -2, 1f)); tabs.add(t)
+                  }
+                  root.addView(frame, LinearLayout.LayoutParams(-1, 0, 1f)); root.addView(bar)
+                  setContentView(root); show(0)
+
+                  thread(isDaemon = true) {
+                      while (true) {
+                          try {
+                              val t = synchronized(queue) { queue.filter { it.state == "بالانتظار" }.maxByOrNull { it.prio } }
+                              if (t == null) Thread.sleep(500) else runTask(t)
+                          } catch (e: Exception) {}
+                      }
+                  }
+                  h.post(tick)
+              }
+
+              private fun show(i: Int) {
+                  pages.forEachIndexed { k, v -> v.visibility = if (k == i) View.VISIBLE else View.GONE }
+                  tabs.forEachIndexed { k, t -> t.setTextColor(if (k == i) OK else MU) }
+                  if (i == 1) loadApps()
+              }
+
+              private val tick = object : Runnable {
+                  override fun run() {
+                      ticks++; renderDl()
+                      if (focus && ticks % 30 == 0) killMarked()
+                      h.postDelayed(this, 1000)
+                  }
+              }
+
+              // ---------- التنزيلات ----------
+              private fun renderDl() {
+                  val sb = StringBuilder()
+                  synchronized(queue) {
+                      for (t in queue.takeLast(8).reversed()) {
+                          val d = t.done.get(); val sp = (d - t.last) / 1e6; t.last = d
+                          val pct = if (t.total > 0) d * 100 / t.total else 0
+                          sb.append("${t.name.ifEmpty { "..." }}\n${t.state} · $pct% · ${f(sp, 2)} MB/s · ${if (t.prio > 0) "أولوية عالية" else "عادية"}\n\n")
+                      }
+                  }
+                  if (sb.isNotEmpty()) sb.append("الملفات تنحفظ في: Android/data/com.wifidoctor.pro/files/Download")
+                  dlOut.text = sb.toString()
+              }
+
+              private fun runTask(t: Task) {
+                  t.state = "جاري"
+                  try {
+                      val c = URL(t.url).openConnection() as HttpURLConnection
+                      c.requestMethod = "HEAD"; c.connectTimeout = 8000; c.readTimeout = 8000
+                      val len = c.contentLengthLong; val ranges = c.getHeaderField("Accept-Ranges") == "bytes"; c.disconnect()
+                      t.name = t.url.substringBefore('?').substringAfterLast('/').ifEmpty { "file" }
+                      val file = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), t.name)
+                      val n = if (len > 0 && ranges) t.conns else 1
+                      t.total = if (len > 0) len else 0
+                      if (len > 0) RandomAccessFile(file, "rw").use { it.setLength(len) } else file.delete()
+                      val part = if (n > 1) len / n else 0L
+                      val bucket = Throttle(t.limit)
+                      val ths = (0 until n).map { i ->
+                          thread {
+                              try {
+                                  val s = i * part; val e = if (i == n - 1) len - 1 else s + part - 1
+                                  val cc = URL(t.url).openConnection() as HttpURLConnection
+                                  if (n > 1) cc.setRequestProperty("Range", "bytes=$s-$e")
+                                  cc.connectTimeout = 8000; cc.readTimeout = 15000
+                                  RandomAccessFile(file, "rw").use { raf ->
+                                      raf.seek(if (n > 1) s else 0L)
+                                      val buf = ByteArray(32768)
+                                      cc.inputStream.use { ins ->
+                                          while (!t.cancel) {
+                                              val r = ins.read(buf); if (r < 0) break
+                                              bucket.take(r); raf.write(buf, 0, r); t.done.addAndGet(r.toLong())
+                                          }
+                                      }
+                                  }
+                              } catch (x: Exception) { t.err = x.message ?: "خطأ" }
+                          }
+                      }
+                      ths.forEach { it.join() }
+                      t.state = if (t.cancel) "ملغي" else if (t.err.isNotEmpty()) "فشل: ${t.err}" else "اكتمل ✓"
+                  } catch (x: Exception) { t.state = "فشل: ${x.message}" }
+              }
+
+              // ---------- التطبيقات ----------
+              private fun hasUsage(): Boolean {
+                  val a = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+                  return a.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, android.os.Process.myUid(), packageName) == AppOpsManager.MODE_ALLOWED
+              }
+
+              private fun loadApps() {
+                  appsBox.removeAllViews()
+                  if (!hasUsage()) {
+                      appsBox.put(tv("لازم تعطي التطبيق إذن «الوصول لبيانات الاستخدام» عشان يعرض مين ياكل النت.", 14f, WARN))
+                      appsBox.put(btn("افتح الإعدادات") { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) })
+                      return
+                  }
+                  thread {
+                      try {
+                          val nsm = getSystemService(Context.NETWORK_STATS_SERVICE) as NetworkStatsManager
+                          val end = System.currentTimeMillis()
+                          val st = nsm.querySummary(ConnectivityManager.TYPE_WIFI, null, end - 86_400_000L, end)
+                          val m = HashMap<Int, Long>(); val bk = NetworkStats.Bucket()
+                          while (st.hasNextBucket()) { st.getNextBucket(bk); m[bk.uid] = (m[bk.uid] ?: 0L) + bk.rxBytes + bk.txBytes }
+                          st.close()
+                          val pm = packageManager
+                          val rows = m.entries.sortedByDescending { it.value }.take(30).mapNotNull { e ->
+                              val pkg = pm.getPackagesForUid(e.key)?.firstOrNull() ?: return@mapNotNull null
+                              val label = try { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() } catch (x: Exception) { pkg }
+                              Triple(label, pkg, e.value)
+                          }
+                          runOnUiThread {
+                              if (rows.isEmpty()) appsBox.put(tv("ما فيه بيانات استهلاك بعد.", 14f, MU))
+                              rows.forEach { (label, pkg, bytes) ->
+                                  val row = LinearLayout(this); row.gravity = Gravity.CENTER_VERTICAL
+                                  val cb = CheckBox(this); cb.text = "$label\n${sz(bytes)}"; cb.setTextColor(TX); cb.isChecked = pkg in marked
+                                  cb.setOnCheckedChangeListener { _, on -> if (on) marked.add(pkg) else marked.remove(pkg) }
+                                  row.addView(cb, LinearLayout.LayoutParams(0, -2, 1f))
+                                  row.addView(btn("إعدادات", LINE) {
+                                      startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$pkg")))
+                                  })
+                                  appsBox.put(row)
+                              }
+                          }
+                      } catch (e: Exception) { runOnUiThread { appsBox.put(tv("خطأ: ${e.message}", 14f, BAD)) } }
+                  }
+              }
+
+              private fun killMarked() {
+                  val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                  marked.forEach { am.killBackgroundProcesses(it) }
+              }
+
+              private fun toggleFocus() {
+                  focus = !focus
+                  focusBtn?.text = if (focus) "وضع التنزيل: شغّال (يوقف المحدّدين كل 30 ثانية)" else "وضع التنزيل: متوقف"
+                  if (focus) killMarked()
+              }
+
+              // ---------- الفحص ----------
+              private fun startScan() {
+                  if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION), 1); return
+                  }
+                  scanBtn.isEnabled = false; scanOut.text = ""
+                  thread {
+                      try { diagnose() } catch (e: Exception) { log("خطأ: ${e.message}") }
+                      runOnUiThread { scanBtn.isEnabled = true }
+                  }
+              }
+
+              override fun onRequestPermissionsResult(c: Int, p: Array<out String>, r: IntArray) {
+                  if (r.firstOrNull() == PackageManager.PERMISSION_GRANTED) startScan()
+                  else scanOut.text = "لازم تسمح بالموقع، أندرويد ما يسمح بمسح الشبكات بدونه."
+              }
+
+              private fun chan(fr: Int) = when {
+                  fr == 2484 -> 14; fr < 3000 -> (fr - 2407) / 5; fr < 5925 -> (fr - 5000) / 5; else -> (fr - 5950) / 5
+              }
+
+              private fun tcp(host: String, port: Int, n: Int): P {
+                  val t = ArrayList<Double>(); var lost = 0
+                  repeat(n) {
+                      val s = Socket(); val st = System.nanoTime()
+                      try { s.connect(InetSocketAddress(host, port), 1500); t.add((System.nanoTime() - st) / 1e6) }
+                      catch (e: ConnectException) { t.add((System.nanoTime() - st) / 1e6) }
+                      catch (e: Exception) { lost++ }
+                      finally { try { s.close() } catch (e: Exception) {} }
+                      Thread.sleep(80)
+                  }
+                  var j = 0.0
+                  for (i in 1 until t.size) j += abs(t[i] - t[i - 1])
+                  return P(if (t.isEmpty()) -1.0 else t.average(), if (t.size > 1) j / (t.size - 1) else 0.0, lost, n)
+              }
+
+              private fun dns(server: String): Double {
+                  val b = ByteArrayOutputStream()
+                  b.write(byteArrayOf(0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                  for (p in "example.com".split(".")) { b.write(p.length); b.write(p.toByteArray()) }
+                  b.write(byteArrayOf(0, 0, 1, 0, 1))
+                  val d = b.toByteArray(); val t = ArrayList<Double>()
+                  repeat(3) {
+                      try {
+                          val s = DatagramSocket(); s.soTimeout = 1500; val st = System.nanoTime()
+                          s.send(DatagramPacket(d, d.size, InetAddress.getByName(server), 53))
+                          s.receive(DatagramPacket(ByteArray(512), 512)); s.close()
+                          t.add((System.nanoTime() - st) / 1e6)
+                      } catch (e: Exception) {}
+                  }
+                  return if (t.isEmpty()) -1.0 else t.average()
+              }
+
+              private fun download(): Double {
+                  val c = URL("https://speed.cloudflare.com/__down?bytes=30000000").openConnection() as HttpURLConnection
+                  c.connectTimeout = 5000; c.readTimeout = 8000
+                  val st = System.nanoTime(); var total = 0L; val buf = ByteArray(65536)
+                  c.inputStream.use { while (true) { val n = it.read(buf); if (n < 0) break; total += n; if (System.nanoTime() - st > 10e9) break } }
+                  return total * 8 / 1e6 / ((System.nanoTime() - st) / 1e9)
+              }
+
+              private fun upload(): Double {
+                  val size = 8_000_000
+                  val c = URL("https://speed.cloudflare.com/__up").openConnection() as HttpURLConnection
+                  c.requestMethod = "POST"; c.doOutput = true; c.connectTimeout = 5000; c.readTimeout = 15000
+                  c.setFixedLengthStreamingMode(size)
+                  val st = System.nanoTime()
+                  c.outputStream.use { o -> val b = ByteArray(65536); var w = 0; while (w < size) { val k = minOf(b.size, size - w); o.write(b, 0, k); w += k } }
+                  c.responseCode
+                  return size * 8 / 1e6 / ((System.nanoTime() - st) / 1e9)
+              }
+
+              private fun diagnose() {
+                  issues.clear()
+                  val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                  val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                  if (!lm.isLocationEnabled) { log("✕ شغّل الموقع (Location) وأعد الفحص."); return }
+                  if (!wm.isWifiEnabled) { log("✕ الواي فاي مطفي."); return }
+                  val ci = wm.connectionInfo
+                  if (ci == null || ci.networkId == -1) { log("✕ أنت مو متصل بواي فاي."); return }
+                  val ssid = (ci.ssid ?: "").trim('"'); val bssid = ci.bssid ?: ""
+                  val freq = ci.frequency; val ch = chan(freq)
+                  val pct = (ci.rssi.coerceIn(-100, -50) + 100) * 2
+                  val band = if (freq < 3000) "2.4GHz" else if (freq < 5925) "5GHz" else "6GHz"
+                  log("📶 $ssid")
+                  log("النطاق $band · القناة $ch · الإشارة $pct% (${ci.rssi} dBm)")
+                  val tx = ci.txLinkSpeedMbps; val rx = ci.rxLinkSpeedMbps
+                  log("سرعة الربط مع الراوتر: إرسال $tx / استقبال $rx Mbps")
+                  if (Build.VERSION.SDK_INT >= 30) log("المعيار: " + when (ci.wifiStandard) { 4 -> "Wi-Fi 4"; 5 -> "Wi-Fi 5"; 6 -> "Wi-Fi 6"; 8 -> "Wi-Fi 7"; else -> "قديم/غير معروف" })
+                  if (pct < 40) issues.add("✕ الإشارة ضعيفة جدًا ($pct%): قرّب من الراوتر.")
+                  else if (pct < 60) issues.add("! الإشارة متوسطة ($pct%).")
+                  if (tx in 1..53) issues.add("✕ سرعة الربط منخفضة ($tx Mbps): هذا سقف سرعتك.")
+
+                  log("\n🔎 الشبكات القريبة...")
+                  wm.startScan(); Thread.sleep(4000)
+                  val list = wm.scanResults
+                  val others = list.filter { it.BSSID != bssid }
+                  val mine = list.find { it.BSSID == bssid }
+                  if (mine != null) {
+                      val w = when (mine.channelWidth) { 0 -> 20; 1 -> 40; 2 -> 80; 3 -> 160; else -> 80 }
+                      log("عرض القناة: $w MHz")
+                      if (freq < 3000 && w >= 40) issues.add("! عرض القناة $w MHz على 2.4GHz يزيد التداخل. خله 20MHz.")
+                  }
+                  val rivals = others.filter { if (freq < 3000) it.frequency < 3000 && abs(chan(it.frequency) - ch) <= 4 else it.frequency == freq }
+                  log("شبكات تزاحم قناتك: ${rivals.size} (من ${others.size})")
+                  val five = others.filter { it.frequency > 4900 }.groupBy { chan(it.frequency) }
+                  if (five.isNotEmpty()) log("قنوات 5GHz: " + five.entries.joinToString("، ") { "${it.key}(${it.value.size})" })
+                  if (freq < 3000) {
+                      fun load(c: Int) = others.filter { it.frequency < 3000 && abs(chan(it.frequency) - c) <= 4 }.sumOf { (it.level.coerceIn(-100, -50) + 100) * 2 }
+                      val best = listOf(1, 6, 11).minByOrNull { load(it) } ?: 1
+                      for (c in 1..13) {
+                          val n = others.count { it.frequency < 3000 && chan(it.frequency) == c }
+                          log("قناة %2d: %s %d%s".format(Locale.US, c, "█".repeat(minOf(n, 12)), n, if (c == ch) "  ← قناتك" else if (c == best) "  ← الأفضل" else ""))
+                      }
+                      if (rivals.size >= 5) issues.add("✕ قناتك $ch مزدحمة (${rivals.size}). غيّرها إلى $best.")
+                      else if (rivals.size >= 2) issues.add("! قناتك $ch فيها تداخل. الأفضل: $best.")
+                      if (ch !in listOf(1, 6, 11)) issues.add("! القناة $ch تتداخل مع غيرها. استخدم 1 أو 6 أو 11 (الأفضل $best).")
+                      if (list.any { it.SSID == ssid && it.frequency > 4900 }) issues.add("! راوترك يبث 5GHz وأنت على 2.4GHz. وصّل على 5GHz.")
+                  } else if (rivals.size >= 3) issues.add("! قناة 5GHz رقم $ch عليها ${rivals.size} شبكات.")
+
+                  log("\n⏱ الاستجابة...")
+                  val g = wm.dhcpInfo.gateway
+                  fun ip(x: Int) = "${x and 255}.${x shr 8 and 255}.${x shr 16 and 255}.${x shr 24 and 255}"
+                  val gw = if (g != 0) tcp(ip(g), 80, 15) else null
+                  if (gw != null) log("الراوتر: ${f(gw.avg, 1)}ms · تذبذب ${f(gw.jit, 1)} · فقد ${gw.loss}/${gw.n}")
+                  val net = tcp("1.1.1.1", 443, 15)
+                  log("الإنترنت (Cloudflare): ${f(net.avg, 1)}ms · تذبذب ${f(net.jit, 1)} · فقد ${net.loss}/${net.n}")
+                  val net2 = tcp("8.8.8.8", 443, 10)
+                  log("الإنترنت (Google): ${f(net2.avg, 1)}ms · فقد ${net2.loss}/${net2.n}")
+
+                  log("\n🌐 مقارنة الـDNS...")
+                  val hosts = linkedMapOf("Cloudflare" to "1.1.1.1", "Google" to "8.8.8.8", "Quad9" to "9.9.9.9")
+                  val priv = mapOf("Cloudflare" to "one.one.one.one", "Google" to "dns.google", "Quad9" to "dns.quad9.net")
+                  if (wm.dhcpInfo.dns1 != 0) hosts["DNS الراوتر/المزوّد"] = ip(wm.dhcpInfo.dns1)
+                  val res = hosts.map { (n, s) -> n to dns(s) }.filter { it.second > 0 }.sortedBy { it.second }
+                  res.forEach { (n, ms) -> log("• $n: ${f(ms)}ms") }
+                  val bestDns = res.firstOrNull()
+                  if (bestDns != null && priv.containsKey(bestDns.first)) log("الأسرع: ${bestDns.first}. فعّله: الإعدادات ← DNS الخاص ← ${priv[bestDns.first]}")
+
+                  log("\n⬇ التنزيل...")
+                  val dl = try { download() } catch (e: Exception) { -1.0 }
+                  log(if (dl > 0) "التنزيل: ${f(dl, 1)} Mbps" else "التنزيل: فشل")
+                  log("⬆ الرفع...")
+                  val ul = try { upload() } catch (e: Exception) { -1.0 }
+                  log(if (ul > 0) "الرفع: ${f(ul, 1)} Mbps" else "الرفع: فشل")
+
+                  val wifiBad = gw != null && (gw.loss > 1 || gw.avg > 15 || gw.jit > 10)
+                  if (wifiBad) issues.add("✕ الاتصال بين جوالك والراوتر متقطع أو بطيء: مشكلة واي فاي.")
+                  if (net.loss > 1 || net.avg > 80) issues.add("! استجابة الإنترنت ضعيفة (${f(net.avg)}ms، فقد ${net.loss}).")
+                  if (net.jit > 25) issues.add("! الاتصال غير مستقر (تذبذب ${f(net.jit)}ms).")
+                  if (dl in 0.1..10.0) issues.add("✕ التنزيل ${f(dl, 1)} Mbps منخفض جدًا.")
+                  log("\n━━━ الخلاصة ━━━")
+                  if (issues.isEmpty()) log("✓ ما لقيت مشكلة واضحة.")
+                  issues.forEach { log(it) }
+                  if (gw != null && !wifiBad && (dl in 0.1..15.0 || net.avg > 80))
+                      log("\n👉 الواي فاي سليم لين الراوتر. المشكلة من الخط أو الباقة (راوتر الشريحة: الإشارة أو الباقة أو ازدحام البرج).")
+                  else if (wifiBad) log("\n👉 المشكلة في الهواء بين جوالك والراوتر: طبّق الحلول فوق.")
+              }
+          }
+          WD_EOF
+          cat > projpro/app/src/main/res/drawable/ic_fg.xml <<'WD_EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:strokeColor="#35C2B2" android:strokeWidth="6" android:strokeLineCap="round" android:pathData="M30,50 A33,33 0 0 1 78,50"/>
+              <path android:strokeColor="#35C2B2" android:strokeWidth="6" android:strokeLineCap="round" android:pathData="M38,60 A22,22 0 0 1 70,60"/>
+              <path android:strokeColor="#35C2B2" android:strokeWidth="6" android:strokeLineCap="round" android:pathData="M46,70 A11,11 0 0 1 62,70"/>
+              <path android:fillColor="#F2B134" android:pathData="M54,80m-5,0a5,5 0 1,0 10,0a5,5 0 1,0 -10,0"/>
+          </vector>
+          WD_EOF
+          cat > projpro/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'WD_EOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_bg"/>
+              <foreground android:drawable="@drawable/ic_fg"/>
+          </adaptive-icon>
+          WD_EOF
+          cat > projpro/app/src/main/res/values/colors.xml <<'WD_EOF'
+          <resources><color name="ic_bg">#0E1B2B</color></resources>
+          WD_EOF
+          cat > projpro/build.gradle.kts <<'WD_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          WD_EOF
+          cat > projpro/gradle.properties <<'WD_EOF'
+          org.gradle.jvmargs=-Xmx2g
+          WD_EOF
+          cat > projpro/settings.gradle.kts <<'WD_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "WifiPro"
+          include(":app")
+          WD_EOF
+      - name: Build
+        working-directory: projpro
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WifiPro-APK
+          path: projpro/app/build/outputs/apk/debug/app-debug.apk
